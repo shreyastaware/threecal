@@ -78,7 +78,7 @@ jobs:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
       - name: Build, push and deploy
-        run: infra/aws/scripts/deploy.sh "${{ vars.AWS_STACK_NAME }}"
+        run: bash infra/aws/scripts/deploy.sh "${{ vars.AWS_STACK_NAME }}"
         env:
           IMAGE_TAG: ${{ needs.changes.outputs.sha }}
           BUILDX_FLAGS: --cache-from type=gha --cache-to type=gha,mode=max
