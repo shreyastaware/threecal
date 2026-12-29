@@ -17,16 +17,22 @@ export const TRUSTED_ROLES = [
   "Therapists",
 ] as const;
 
+export const GITHUB_URL = "https://github.com/shreyastaware/threecal";
+
+// Transactional email for threecal is sent with Loops.
+export const LOOPS_URL = "https://loops.so";
+
 export interface SocialLink {
   name: string;
   href: string;
-  icon: "instagram" | "x" | "reddit";
+  icon: "instagram" | "x" | "reddit" | "github";
 }
 
 export const SOCIAL_LINKS: SocialLink[] = [
   { name: "Instagram", href: "https://www.instagram.com/threecaldotcom/", icon: "instagram" },
   { name: "X (Twitter)", href: "https://x.com/threecaldotcom", icon: "x" },
   { name: "Reddit", href: "https://www.reddit.com/r/threecal/", icon: "reddit" },
+  { name: "GitHub", href: GITHUB_URL, icon: "github" },
 ];
 
 export interface HowItWorksStep {
