@@ -23,11 +23,23 @@ The API is built from `backend/Dockerfile`. The container runs `alembic upgrade 
    - `DATABASE_URL=sqlite:////data/threecal.db` (four slashes = absolute path on the volume)
    - `JWT_SECRET_KEY`, `CREDENTIALS_ENCRYPTION_KEY`, `WEBHOOK_SECRET`: long random values
    - `AUTH_COOKIE_SECURE=true`, `CORS_ORIGINS=https://threecal.com`, `FRONTEND_URL`, `PUBLIC_API_URL`
-   - `EMAIL_PROVIDER=smtp` + `SMTP_*` (Brevo SMTP credentials)
+   - `EMAIL_PROVIDER=loops` + `LOOPS_API_KEY`, `LOOPS_DEFAULT_TRANSACTIONAL_ID` (see "Email via Loops"); or `EMAIL_PROVIDER=smtp` + `SMTP_*` (Brevo SMTP)
    - `R2_*` credentials, optionally `BACKUP_R2_BUCKET_NAME` (a **private** bucket for backups)
    - `SCHEDULER_ENABLED=true`
    - Observability: `SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE` (e.g. `0.1`), `LOKI_URL`, `LOKI_USERNAME`, `LOKI_PASSWORD`, `LOG_LEVEL`
 4. Keep the service at **one replica**: Railway volumes do not support replicas, and SQLite needs a single writer.
+
+### Email via Loops
+
+Loops sends from templates built in its dashboard, not from our HTML. Each email carries a template key and the same data variables:
+
+`subject`, `preheader`, `heading`, `body`, `details`, `actionLabel`, `actionUrl`, `links`, `footer`, `text` (every key is always sent; unused ones are empty).
+
+1. In Loops, create one transactional email (the generic template), set its **Subject** to the `subject` data variable, and lay out the body with the variables above (mark the ones that can be empty as optional). Publish it and set its id as `LOOPS_DEFAULT_TRANSACTIONAL_ID`.
+2. To give an email its own design, create another template and map its key in `LOOPS_TRANSACTIONAL_IDS=key=id,key=id`. Keys: `auth.email_verification`, `auth.password_reset`, `booking.confirmed.invitee`, `booking.confirmed.host`, `booking.{cancelled,rescheduled,reminder}.{invitee,host}`.
+3. Booking emails attach `.ics` calendar invites. Ask Loops support to enable attachments, then set `LOOPS_ATTACHMENTS_ENABLED=true`; until then emails go out without the invite (a warning is logged).
+
+Switching back is config only: `EMAIL_PROVIDER=smtp` (or `console`). New providers implement `EmailProvider` and register in `app/domains/email/service.py`.
 
 ### Scheduled jobs
 

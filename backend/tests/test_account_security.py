@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.domains.auth import router as auth_router
 from app.domains.auth.models import AuthToken
 from app.domains.bookings.models import Booking, BookingStatus
+from app.domains.email.templates import EmailTemplateData
 from app.domains.email.providers import EmailAttachment, EmailProvider
 from app.domains.event_types.models import EventType
 from app.domains.users.models import User
@@ -39,6 +40,7 @@ class RecordingEmailProvider(EmailProvider):
         text: str,
         html: str | None = None,
         attachments: Sequence[EmailAttachment] = (),
+        template: EmailTemplateData | None = None,
     ) -> None:
         self.sent.append({"recipient": recipient, "subject": subject, "text": text, "html": html or ""})
 

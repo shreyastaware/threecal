@@ -5,6 +5,7 @@ text alternative never drifts from the HTML. All values are HTML-escaped; links 
 only rendered for http(s) URLs.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from html import escape
 from string import Template
@@ -42,17 +43,36 @@ $links
 )
 
 
+# Template key used when an email has no dedicated template in a template-based provider.
+GENERIC_TEMPLATE = "generic"
+
+
+@dataclass(frozen=True)
+class EmailTemplateData:
+    """Structured content for template-based providers (e.g. Loops); raw providers ignore it.
+
+    ``key`` names the email (e.g. "booking.confirmed.invitee") so a provider can map it
+    to its own template id; ``variables`` are flat strings every template can use.
+    """
+
+    key: str
+    variables: Mapping[str, str]
+
+
 @dataclass(frozen=True)
 class RenderedEmail:
     subject: str
     text: str
     html: str
+    template: EmailTemplateData | None = None
 
 
 @dataclass(frozen=True)
 class EmailContent:
     subject: str
     heading: str
+    # Stable key identifying this email for template-based providers.
+    template: str = GENERIC_TEMPLATE
     paragraphs: list[str] = field(default_factory=list)
     # Label/value rows shown in a summary table.
     details: list[tuple[str, str]] = field(default_factory=list)
@@ -123,7 +143,29 @@ def render_email(content: EmailContent) -> RenderedEmail:
         links=links_html,
         footer=escape(content.footer),
     )
-    return RenderedEmail(subject=content.subject, text=render_text(content), html=html)
+    return RenderedEmail(
+        subject=content.subject,
+        text=render_text(content),
+        html=html,
+        template=EmailTemplateData(key=content.template, variables=template_variables(content)),
+    )
+
+
+def template_variables(content: EmailContent) -> dict[str, str]:
+    """Flatten content into string variables. Every key is always present (empty when unused)."""
+    action_label, action_url = content.action if content.action and _is_url(content.action[1]) else ("", "")
+    return {
+        "subject": content.subject,
+        "preheader": content.preheader or content.heading,
+        "heading": content.heading,
+        "body": "\n\n".join(content.paragraphs),
+        "details": "\n".join(f"{label}: {value}" for label, value in content.details),
+        "actionLabel": action_label,
+        "actionUrl": action_url,
+        "links": "\n".join(f"{label}: {url}" for label, url in content.links if _is_url(url)),
+        "footer": content.footer,
+        "text": render_text(content),
+    }
 
 
 def render_text(content: EmailContent) -> str:

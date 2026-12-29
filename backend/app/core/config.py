@@ -36,13 +36,25 @@ class Settings(BaseSettings):
 
     cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
 
-    email_provider: Literal["console", "smtp"] = "console"
+    email_provider: Literal["console", "smtp", "loops"] = "console"
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_from_email: str = "bookings@threecal.com"
     smtp_use_tls: bool = True
+    # Loops transactional email (EMAIL_PROVIDER=loops). Loops sends from templates built in
+    # its dashboard: each email's template key maps to a transactional id, falling back
+    # to LOOPS_DEFAULT_TRANSACTIONAL_ID (one generic template that uses the shared variables).
+    loops_api_key: str = ""
+    loops_api_url: str = "https://app.loops.so/api/v1"
+    loops_default_transactional_id: str = ""
+    # "key=id" pairs, comma-separated, e.g. "auth.password_reset=clx123,booking.confirmed.invitee=clx456".
+    loops_transactional_ids: Annotated[dict[str, str], NoDecode] = {}
+    # Attachments (calendar invites) must be enabled on the Loops account by Loops support first.
+    loops_attachments_enabled: bool = False
+    loops_add_to_audience: bool = False
+    loops_timeout_seconds: float = Field(default=10.0, gt=0)
     webhook_secret: str = "development-webhook-secret"
 
     credentials_encryption_key: str = "development-only-payment-credentials-key"
@@ -110,6 +122,21 @@ class Settings(BaseSettings):
     def parse_cors_origins(cls, value: object) -> object:
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
+
+    @field_validator("loops_transactional_ids", mode="before")
+    @classmethod
+    def parse_loops_transactional_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            pairs: dict[str, str] = {}
+            for item in value.split(","):
+                if not item.strip():
+                    continue
+                key, separator, transactional_id = item.partition("=")
+                if not separator or not key.strip() or not transactional_id.strip():
+                    raise ValueError("LOOPS_TRANSACTIONAL_IDS must be comma-separated key=id pairs.")
+                pairs[key.strip()] = transactional_id.strip()
+            return pairs
         return value
 
     @field_validator("reminder_offsets_minutes", mode="before")

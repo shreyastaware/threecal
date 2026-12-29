@@ -57,6 +57,11 @@ class BookingContext:
         return f"{settings.frontend_url.rstrip('/')}/{self.host.username}/{self.event_type.slug}"
 
 
+def _role(for_host: bool) -> str:
+    """Recipient segment of a template key, e.g. "booking.cancelled.host"."""
+    return "host" if for_host else "invitee"
+
+
 def _policy_line() -> str:
     hours = settings.invitee_change_cutoff_hours
     return f"You can reschedule or cancel online until {hours} hours before the start."
@@ -116,6 +121,7 @@ def invitee_confirmation(ctx: BookingContext) -> EmailContent:
     if ctx.manage_url:
         paragraphs.append(_policy_line())
     return EmailContent(
+        template="booking.confirmed.invitee",
         subject=f"Confirmed: {ctx.event_type.title} with {ctx.host.full_name} on {format_short_date(ctx.starts_at, booking.invitee_timezone)}",
         heading="Your booking is confirmed",
         preheader=format_when(ctx.starts_at, ctx.ends_at, booking.invitee_timezone),
@@ -129,6 +135,7 @@ def invitee_confirmation(ctx: BookingContext) -> EmailContent:
 def host_new_booking(ctx: BookingContext) -> EmailContent:
     booking = ctx.booking
     return EmailContent(
+        template="booking.confirmed.host",
         subject=f"New booking: {booking.invitee_name} – {ctx.event_type.title} on {format_short_date(ctx.starts_at, ctx.host.timezone)}",
         heading="You have a new booking",
         preheader=format_when(ctx.starts_at, ctx.ends_at, ctx.host.timezone),
@@ -179,6 +186,7 @@ def cancellation(ctx: BookingContext, *, for_host: bool) -> EmailContent:
         details.append(("Refund", ctx.amount))
     rebook = None if for_host else ctx.rebook_url
     return EmailContent(
+        template=f"booking.cancelled.{_role(for_host)}",
         subject=f"Cancelled: {ctx.event_type.title} with {other} on {format_short_date(ctx.starts_at, timezone_name)}",
         heading="Booking cancelled",
         paragraphs=paragraphs,
@@ -203,6 +211,7 @@ def reschedule(ctx: BookingContext, previous_starts_at: datetime, previous_ends_
     details = _host_details(ctx, "New time") if for_host else _invitee_details(ctx, "New time")
     details.insert(1, ("Previous time", format_when(previous_starts_at, previous_ends_at, timezone_name)))
     return EmailContent(
+        template=f"booking.rescheduled.{_role(for_host)}",
         subject=f"Rescheduled: {ctx.event_type.title} with {other} – now {format_short_date(ctx.starts_at, timezone_name)}",
         heading="Booking rescheduled",
         preheader=format_when(ctx.starts_at, ctx.ends_at, timezone_name),
@@ -219,6 +228,7 @@ def reminder(ctx: BookingContext, offset_minutes: int, *, for_host: bool) -> Ema
     other = booking.invitee_name if for_host else ctx.host.full_name
     lead = format_offset(offset_minutes)
     return EmailContent(
+        template=f"booking.reminder.{_role(for_host)}",
         subject=f"Reminder: {ctx.event_type.title} with {other} {lead}",
         heading=f"Your booking starts {lead}",
         preheader=format_when(ctx.starts_at, ctx.ends_at, timezone_name),

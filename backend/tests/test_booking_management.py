@@ -14,6 +14,7 @@ from app.core.database import get_db
 from app.core.events import BOOKING_CANCELLED, BOOKING_CONFIRMED, BOOKING_RESCHEDULED, DomainEvent, event_bus
 from app.domains.bookings.models import Booking
 from app.domains.email import service as email_service
+from app.domains.email.templates import EmailTemplateData
 from app.domains.email.providers import EmailAttachment, EmailProvider
 from app.domains.email.service import EmailService
 from app.domains.notifications.formatting import format_amount, format_when
@@ -42,6 +43,7 @@ class RecordingEmailProvider(EmailProvider):
         text: str,
         html: str | None = None,
         attachments: Sequence[EmailAttachment] = (),
+        template: EmailTemplateData | None = None,
     ) -> None:
         self.sent.append({"recipient": recipient, "subject": subject, "text": text, "html": html, "attachments": list(attachments)})
 

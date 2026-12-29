@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from email.message import EmailMessage
 
 from app.core.config import settings
+from app.domains.email.templates import EmailTemplateData
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,10 @@ class EmailAttachment:
         return f"{self.mime_type}{extras}"
 
 
+class EmailDeliveryError(Exception):
+    """A provider could not hand the email over for delivery."""
+
+
 class EmailProvider(ABC):
     @abstractmethod
     def send(
@@ -37,8 +42,13 @@ class EmailProvider(ABC):
         text: str,
         html: str | None = None,
         attachments: Sequence[EmailAttachment] = (),
+        template: EmailTemplateData | None = None,
     ) -> None:
-        """Send one email. ``text`` is always present; ``html`` is the rich alternative."""
+        """Send one email. ``text`` is always present; ``html`` is the rich alternative.
+
+        ``template`` carries structured content for template-based providers; raw
+        providers (console, SMTP) send ``text``/``html`` and ignore it.
+        """
         raise NotImplementedError
 
 
@@ -51,10 +61,13 @@ class ConsoleEmailProvider(EmailProvider):
         text: str,
         html: str | None = None,
         attachments: Sequence[EmailAttachment] = (),
+        template: EmailTemplateData | None = None,
     ) -> None:
         print(f"Email to {recipient}: {subject}\n{text}")
         if html:
             print(f"[html alternative: {len(html)} characters]")
+        if template:
+            print(f"[template: {template.key}]")
         for attachment in attachments:
             print(f"[attachment: {attachment.filename} ({attachment.content_type}, {len(attachment.content)} bytes)]")
 
@@ -96,6 +109,7 @@ class SMTPEmailProvider(EmailProvider):
         text: str,
         html: str | None = None,
         attachments: Sequence[EmailAttachment] = (),
+        template: EmailTemplateData | None = None,
     ) -> None:
         message = build_mime_message(
             sender=settings.smtp_from_email,
