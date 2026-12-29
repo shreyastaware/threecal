@@ -15,6 +15,20 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    # Production runs on RDS Postgres 17; tests run on both SQLite and Postgres.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: threecal
+          POSTGRES_PASSWORD: threecal
+          POSTGRES_DB: threecal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U threecal"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -31,6 +45,15 @@ jobs:
         run: uv run pytest -q
         env:
           ENVIRONMENT: test
+      - name: Migrations on Postgres (upgrade + model drift check)
+        run: uv run alembic upgrade head && uv run alembic check
+        env:
+          DATABASE_URL: postgresql+psycopg://threecal:threecal@localhost:5432/threecal
+      - name: Test on Postgres
+        run: uv run pytest -q
+        env:
+          ENVIRONMENT: test
+          TEST_DATABASE_URL: postgresql+psycopg://threecal:threecal@localhost:5432/threecal
 
   frontend:
     runs-on: ubuntu-latest

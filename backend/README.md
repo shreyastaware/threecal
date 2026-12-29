@@ -12,7 +12,13 @@ uv run ruff check app tests alembic && uv run mypy app
 
 Provider credentials are encrypted with `CREDENTIALS_ENCRYPTION_KEY`. Keep this key stable and secret; changing it makes existing provider credentials unreadable.
 
-## Deploying to Railway
+## Deploying to AWS (production)
+
+Production runs on AWS in `ap-south-1`: one EC2 instance (Docker + Caddy for HTTPS) and RDS Postgres 17, defined in `infra/aws/threecal.yaml`. Settings come from SSM Parameter Store and `DATABASE_URL` from the RDS secret. Pushes to `main` deploy after CI passes. See [`infra/aws/README.md`](../infra/aws/README.md).
+
+Tests run on SQLite by default; set `TEST_DATABASE_URL=postgresql+psycopg://...` to run them on Postgres (CI does both).
+
+## Deploying to Railway (alternative)
 
 The API is built from `backend/Dockerfile`. The container runs `alembic upgrade head` and then uvicorn on `$PORT`, as an unprivileged `app` user (the entrypoint only uses root to `chown` the volume, which Railway mounts as root).
 

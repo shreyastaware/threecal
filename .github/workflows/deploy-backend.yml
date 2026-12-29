@@ -1,0 +1,84 @@
+name: Deploy backend
+
+# Deploys the API to AWS (infra/aws) after CI passes on a push to main, or on demand.
+# Repository variables: AWS_REGION, AWS_DEPLOY_ROLE_ARN, AWS_STACK_NAME (see infra/aws/README.md).
+#
+# Security: workflow_run's `branches` filter matches the branch *name* only, so a fork PR from a branch
+# called "main" also triggers this workflow, in the base repo's main context. The `if` below only accepts
+# CI runs for pushes to this repository's main; the deploy job also runs in the `aws-production`
+# environment, which the AWS role's trust policy requires.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: deploy-backend-${{ vars.AWS_STACK_NAME }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.diff.outputs.backend }}
+      sha: ${{ steps.diff.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - id: diff
+        name: Did backend/ or infra/aws/ change since the last successful deploy?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          last="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow deploy-backend.yml --branch main --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // empty' || true)"
+          if [ "${{ github.event_name }}" = workflow_dispatch ] || [ -z "$last" ] \
+            || ! git cat-file -e "$last^{commit}" 2>/dev/null \
+            || ! git diff --quiet "$last" HEAD -- backend infra/aws; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "backend=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    environment: aws-production
+    timeout-minutes: 40
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Build, push and deploy
+        run: infra/aws/scripts/deploy.sh "${{ vars.AWS_STACK_NAME }}"
+        env:
+          IMAGE_TAG: ${{ needs.changes.outputs.sha }}
+          BUILDX_FLAGS: --cache-from type=gha --cache-to type=gha,mode=max

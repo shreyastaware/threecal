@@ -5,6 +5,9 @@
 *.db-shm
 *.sqlite
 *.sqlite3
+*.bak
+# Local notes and transcripts
+*.txt
 .env
 .env.*
 !.env.example

@@ -1,8 +1,15 @@
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+# Development-only defaults. Production refuses to start with any of them (see Settings.reject_development_secrets).
+DEVELOPMENT_JWT_SECRET_KEY = "development-only-change-this-secret-before-deploying"
+DEVELOPMENT_WEBHOOK_SECRET = "development-webhook-secret"
+DEVELOPMENT_CREDENTIALS_ENCRYPTION_KEY = "development-only-payment-credentials-key"
+MIN_PRODUCTION_SECRET_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -18,7 +25,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./threecal.db"
     auto_create_tables: bool = True
 
-    jwt_secret_key: str = "development-only-change-this-secret-before-deploying"
+    jwt_secret_key: str = DEVELOPMENT_JWT_SECRET_KEY
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 7
     auth_cookie_name: str = "threecal_access_token"
@@ -55,9 +62,9 @@ class Settings(BaseSettings):
     loops_attachments_enabled: bool = False
     loops_add_to_audience: bool = False
     loops_timeout_seconds: float = Field(default=10.0, gt=0)
-    webhook_secret: str = "development-webhook-secret"
+    webhook_secret: str = DEVELOPMENT_WEBHOOK_SECRET
 
-    credentials_encryption_key: str = "development-only-payment-credentials-key"
+    credentials_encryption_key: str = DEVELOPMENT_CREDENTIALS_ENCRYPTION_KEY
     public_api_url: str = "http://localhost:8000"
     frontend_url: str = "http://localhost:3000"
 
@@ -123,6 +130,21 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value
+
+    @model_validator(mode="after")
+    def reject_development_secrets(self) -> "Settings":
+        """Fail fast instead of silently signing tokens or encrypting data with well-known development values."""
+        if self.environment != "production":
+            return self
+        secrets = {
+            "JWT_SECRET_KEY": (self.jwt_secret_key, DEVELOPMENT_JWT_SECRET_KEY),
+            "CREDENTIALS_ENCRYPTION_KEY": (self.credentials_encryption_key, DEVELOPMENT_CREDENTIALS_ENCRYPTION_KEY),
+            "WEBHOOK_SECRET": (self.webhook_secret, DEVELOPMENT_WEBHOOK_SECRET),
+        }
+        weak = [name for name, (value, default) in secrets.items() if value == default or len(value) < MIN_PRODUCTION_SECRET_LENGTH]
+        if weak:
+            raise ValueError(f"Set strong production values (at least {MIN_PRODUCTION_SECRET_LENGTH} characters) for: {', '.join(weak)}")
+        return self
 
     @field_validator("loops_transactional_ids", mode="before")
     @classmethod

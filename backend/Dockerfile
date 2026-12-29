@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Threecal API image for Railway. Keep PYTHON_VERSION in sync with backend/.python-version.
+# Threecal API image (AWS EC2 via infra/aws; also runs on Railway). Keep PYTHON_VERSION in sync with backend/.python-version.
 ARG PYTHON_VERSION=3.10
 
 FROM ghcr.io/astral-sh/uv:0.8.13 AS uv

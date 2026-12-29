@@ -123,11 +123,11 @@ CI runs the same checks in `.github/workflows/ci.yml`.
 
 ## Operations
 
-- The backend Docker image applies `alembic upgrade head` on start; see `backend/README.md` for the Railway volume, scheduler, and environment setup.
-- Set `SCHEDULER_ENABLED=true` on the single Railway API instance to expire unpaid bookings, send reminders, and back up SQLite to R2 daily.
+- The backend runs on AWS (`ap-south-1`): EC2 + Caddy + RDS Postgres 17, defined in `infra/aws/` (see `infra/aws/README.md`). Deploys run `alembic upgrade head` before swapping the container.
+- `SCHEDULER_ENABLED=true` is set on the single EC2 API instance to expire unpaid bookings and send reminders; RDS handles database backups.
 - Keep `CREDENTIALS_ENCRYPTION_KEY` stable and secret because host bank account numbers and PANs are encrypted at rest.
-- Deploy the frontend to Vercel and the backend to Railway according to the project deployment target.
-- SQLite is the initial database and is intended to use a Railway persistent volume with backups to Cloudflare R2; PostgreSQL is the planned later database.
+- Deploy the frontend to Vercel; the backend deploys to AWS from `main` via `.github/workflows/deploy-backend.yml`.
+- PostgreSQL (RDS) is the production database. SQLite is still used for local development and tests; its R2 backup job only runs for SQLite.
 
 ## License
 

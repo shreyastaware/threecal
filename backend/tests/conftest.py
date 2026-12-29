@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator
 from pathlib import Path
 
@@ -24,11 +25,17 @@ def disable_rate_limiting(monkeypatch: pytest.MonkeyPatch) -> Generator[None, No
 
 @pytest.fixture
 def client(tmp_path: Path) -> Generator[TestClient, None, None]:
-    database_path = tmp_path / "test.db"
-    engine = create_engine(
-        f"sqlite:///{database_path}",
-        connect_args={"check_same_thread": False},
-    )
+    # TEST_DATABASE_URL runs the suite against another database (CI uses Postgres); default is a temp SQLite file.
+    test_database_url = os.environ.get("TEST_DATABASE_URL")
+    if test_database_url:
+        engine = create_engine(test_database_url)
+        Base.metadata.drop_all(bind=engine)
+    else:
+        database_path = tmp_path / "test.db"
+        engine = create_engine(
+            f"sqlite:///{database_path}",
+            connect_args={"check_same_thread": False},
+        )
     testing_session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     Base.metadata.create_all(bind=engine)
 

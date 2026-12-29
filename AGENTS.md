@@ -6,11 +6,11 @@ Here's the technology Stack Frontend - Next.js (App Router), React, TypeScript, 
 
 Deployment
 
-Frontend - Vercel Backend - Railway
+Frontend - Vercel Backend - AWS (EC2 + Caddy, ap-south-1; infra in infra/aws)
 
 Database
 
-SQLite on Railway Persistent Volume initially and automatically daily backups of the database will be taken to cloudflare r2 PostgreSQL later
+PostgreSQL on AWS RDS in production (automated backups); SQLite for local development and tests
 
 Storage - Cloudflare R2
 

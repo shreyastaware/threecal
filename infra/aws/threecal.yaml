@@ -1,0 +1,595 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  threecal API on AWS: one EC2 instance (Docker: FastAPI behind Caddy with automatic HTTPS) on an Elastic IP,
+  RDS PostgreSQL in private subnets, ECR for images, SSM Parameter Store for app config, and a GitHub OIDC
+  deploy role. No NAT gateway or load balancer, to keep the monthly cost low.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      Internet -> EIP -> EC2 [Caddy :80/:443 -> threecal-api :8000] -> RDS Postgres :5432 (private subnets).
+      Images in ECR; app settings in SSM /threecal/<env>/*; DB credentials in Secrets Manager.
+      GitHub Actions (OIDC role) pushes images and runs /usr/local/bin/threecal-deploy via SSM Run Command.
+    must:
+      - "Exactly one app instance: the in-process scheduler would double-send reminders and run jobs twice"
+      - "RDS stays private (no public access); only the app security group may reach 5432"
+      - "No SSH: shell access is through SSM Session Manager"
+    ref:
+      - infra/aws/README.md
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging]
+    Description: Used in the SSM parameter path (/threecal/<EnvironmentName>/) and resource tags.
+  ApiDomain:
+    Type: String
+    Default: api.threecal.com
+    AllowedPattern: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+    Description: Hostname Caddy serves and requests a Let's Encrypt certificate for. Point its A record at the ApiPublicIp output.
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues: [t4g.micro, t4g.small, t4g.medium]
+    Description: Graviton (arm64) instance for the API and Caddy.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t4g.micro, db.t4g.small, db.t4g.medium]
+  DbEngineVersion:
+    Type: String
+    Default: "17.12"
+    AllowedPattern: "^17\\.[0-9]+$"
+    Description: PostgreSQL 17 minor version. Minor upgrades are applied automatically in the maintenance window.
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+    Description: Initial gp3 storage in GiB (storage autoscaling raises it up to 100 GiB).
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 arm64. Resolved at deploy time; changing it replaces the instance.
+  GitHubRepository:
+    Type: String
+    Default: shreyastaware/threecal
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: owner/repo allowed to assume the deploy role from its main branch.
+  GitHubEnvironment:
+    Type: String
+    Default: aws-production
+    AllowedPattern: "^[A-Za-z0-9_.-]+$"
+    Description: GitHub Actions environment the deploy job must run in (its OIDC subject claim).
+  GitHubOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: Existing token.actions.githubusercontent.com OIDC provider ARN. Leave empty to create one (one per account).
+
+Conditions:
+  CreateGitHubOidcProvider: !Equals [!Ref GitHubOidcProviderArn, ""]
+
+Resources:
+  # ------------------------------------------------------------------ network
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-vpc" }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-igw" }
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Hosts the app instance. Auto-assigned public IP lets first-boot setup reach the internet before the
+          Elastic IP is associated (the EIP then replaces it).
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-a" }
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-private-a" }
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RDS subnet groups need two AZs even for a single-AZ instance; also allows a Multi-AZ upgrade later.
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-private-b" }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public" }
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # Private subnets get a route table with only the local VPC route: the database never needs the internet.
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-private" }
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ------------------------------------------------------------------ security groups
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Public web server without a load balancer: Caddy terminates TLS on the instance, so 80 (ACME HTTP-01 and
+          redirect to HTTPS) and 443 must be open to the internet. Nothing else is exposed; no SSH (use SSM).
+        must:
+          - "Only 80 and 443 open to 0.0.0.0/0; never open 8000 or 22"
+    Properties:
+      GroupDescription: threecal API instance - HTTP and HTTPS from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP (ACME challenge and HTTPS redirect) }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS }
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-app" }
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: threecal Postgres - only from the API instance
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: Postgres from the API instance
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-db" }
+
+  # ------------------------------------------------------------------ database
+
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Generated master credentials, resolved into RDS at deploy time and read by the instance to build
+          DATABASE_URL. Alphanumeric only so the password is URL-safe. Not rotated automatically: rotation would
+          need an app restart to pick up the new password.
+        must:
+          - "Retained on stack delete: the retained DB snapshot needs these credentials"
+    Properties:
+      Description: !Sub "threecal ${EnvironmentName} Postgres master credentials"
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "threecal"}'
+        GenerateStringKey: password
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: threecal private subnets
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Postgres replaces the SQLite file so backups, point-in-time recovery and patching are managed.
+          Single-AZ db.t4g.micro to keep cost low; set MultiAZ true for a standby later.
+        must:
+          - "PubliclyAccessible false; StorageEncrypted true"
+          - "DeletionProtection true: disable it explicitly before any intentional teardown"
+        mutability:
+          DBName: must-never-change
+          StorageEncrypted: must-never-change
+          MasterUsername: must-never-change
+    Properties:
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: threecal
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}"
+      AllocatedStorage: !Ref DbAllocatedStorage
+      MaxAllocatedStorage: 100
+      StorageType: gp3
+      StorageEncrypted: true
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      # 02:00-03:00 IST backups, Sunday 03:30-04:30 IST maintenance.
+      PreferredBackupWindow: "20:30-21:30"
+      PreferredMaintenanceWindow: "sun:22:00-sun:23:00"
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: true
+      EnableCloudwatchLogsExports: [postgresql]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-postgres" }
+
+  # ------------------------------------------------------------------ images
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: API images (arm64). Tags are git SHAs plus a moving 'latest' that a replaced instance boots from.
+    Properties:
+      EmptyOnDelete: true
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules": [{"rulePriority": 1, "description": "Keep the 20 most recent images",
+          "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 20},
+          "action": {"type": "expire"}}]}
+
+  # ------------------------------------------------------------------ instance
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          SSM Session Manager and Run Command, pulling images from this repository, and reading this
+          environment's parameters and the DB secret. Nothing else.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: threecal-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt Repository.Arn
+              - Sid: AppConfig
+                Effect: Allow
+                Action:
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameters
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/threecal/${EnvironmentName}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/threecal/${EnvironmentName}/*"
+              - Sid: DatabaseCredentials
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecret
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          IMDSv2 only with hop limit 1, so containers cannot reach the instance role. User data installs Docker,
+          writes the Caddyfile, config and the threecal-deploy script, then starts the latest image.
+        must:
+          - "Changing user data or the AMI replaces the instance (brief downtime; Elastic IP and data in RDS are kept)"
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${AWS::StackName}-api" }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            retry() { n=0; until "$@"; do n=$((n + 1)); [ "$n" -ge 10 ] && return 1; sleep 10; done; }
+
+            retry dnf install -y docker jq
+            mkdir -p /etc/docker /opt/threecal
+            cat > /etc/docker/daemon.json <<'EOF'
+            {"log-driver": "json-file", "log-opts": {"max-size": "20m", "max-file": "5"}}
+            EOF
+            systemctl enable --now docker
+
+            cat > /opt/threecal/Caddyfile <<'EOF'
+            ${ApiDomain} {
+            	encode zstd gzip
+            	reverse_proxy threecal-api:8000
+            }
+            EOF
+
+            cat > /opt/threecal/config <<'EOF'
+            AWS_REGION=${AWS::Region}
+            API_DOMAIN=${ApiDomain}
+            IMAGE_REPOSITORY=${Repository.RepositoryUri}
+            PARAMETER_PATH=/threecal/${EnvironmentName}
+            DB_SECRET_ARN=${DatabaseSecret}
+            DB_HOST=${Database.Endpoint.Address}
+            DB_PORT=${Database.Endpoint.Port}
+            DB_NAME=threecal
+            EOF
+
+            cat > /usr/local/bin/threecal-deploy <<'EOF'
+            #!/bin/bash
+            # Pull an API image from ECR and (re)start it behind Caddy. Usage: threecal-deploy [image-tag]
+            set -euo pipefail
+            . /opt/threecal/config
+            TAG="${!1:-latest}"
+            IMAGE="$IMAGE_REPOSITORY:$TAG"
+            ENV_FILE=/opt/threecal/api.env
+            umask 077
+
+            # App settings: fixed production defaults, overridden by SSM parameters, plus DATABASE_URL from the DB secret.
+            secret=$(aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$DB_SECRET_ARN" --query SecretString --output text)
+            aws ssm get-parameters-by-path --region "$AWS_REGION" --path "$PARAMETER_PATH" --recursive --with-decryption --output json \
+              | jq -r --arg domain "$API_DOMAIN" --arg db "$DB_HOST:$DB_PORT/$DB_NAME" --argjson secret "$secret" '
+                  {ENVIRONMENT: "production", AUTO_CREATE_TABLES: "false", SCHEDULER_ENABLED: "true",
+                   TRUST_PROXY_HEADERS: "true", AUTH_COOKIE_SECURE: "true", PUBLIC_API_URL: ("https://" + $domain)}
+                  + (.Parameters | map({key: (.Name | split("/") | last), value: .Value}) | from_entries)
+                  + {DATABASE_URL: ("postgresql+psycopg://" + $secret.username + ":" + $secret.password + "@" + $db + "?sslmode=require")}
+                  | to_entries[] | "\(.key)=\(.value)"' > "$ENV_FILE.tmp"
+            mv "$ENV_FILE.tmp" "$ENV_FILE"
+
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$(echo "$IMAGE_REPOSITORY" | cut -d/ -f1)"
+            docker pull "$IMAGE"
+            docker network inspect threecal >/dev/null 2>&1 || docker network create threecal
+
+            # Migrate first: a failed migration leaves the running API untouched.
+            docker run --rm --network threecal --env-file "$ENV_FILE" "$IMAGE" alembic upgrade head
+
+            docker rm -f threecal-api >/dev/null 2>&1 || true
+            docker run -d --name threecal-api --network threecal --restart unless-stopped --env-file "$ENV_FILE" "$IMAGE"
+
+            healthy=false
+            for _ in $(seq 1 45); do
+              if docker exec threecal-api python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" >/dev/null 2>&1; then
+                healthy=true
+                break
+              fi
+              sleep 2
+            done
+            if [ "$healthy" != true ]; then
+              docker logs --tail 100 threecal-api || true
+              echo "threecal-api did not become healthy" >&2
+              exit 1
+            fi
+
+            if ! docker ps --format '{{.Names}}' | grep -qx threecal-caddy; then
+              docker rm -f threecal-caddy >/dev/null 2>&1 || true
+              docker run -d --name threecal-caddy --network threecal --restart unless-stopped \
+                -p 80:80 -p 443:443 \
+                -v /opt/threecal/Caddyfile:/etc/caddy/Caddyfile:ro -v caddy_data:/data -v caddy_config:/config \
+                caddy:2
+            fi
+
+            docker image prune -af --filter "until=168h" >/dev/null 2>&1 || true
+            echo "deployed $IMAGE"
+            EOF
+            chmod 755 /usr/local/bin/threecal-deploy
+
+            # Start the latest image. On a brand-new stack it may not be pushed yet; later deploys come from CI or scripts/deploy.sh.
+            /usr/local/bin/threecal-deploy latest || echo "initial deploy failed (see output above); run scripts/deploy.sh"
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref AppSecurityGroup]
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stable address for the api.threecal.com A record; survives instance replacement.
+        must:
+          - "Keep this resource: replacing it changes the public IP and breaks DNS until the A record is updated"
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-api" }
+
+  ElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIp.AllocationId
+      InstanceId: !Ref Instance
+
+  # ------------------------------------------------------------------ CI/CD
+
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateGitHubOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Assumed by GitHub Actions jobs running in the GitHubEnvironment environment only (OIDC, no stored keys).
+          Can push to this repository, read this stack's outputs, and run commands on this instance only.
+        must:
+          - "Trust stays limited to repo:<GitHubRepository>:environment:<GitHubEnvironment>"
+          - "The workflow must only run that environment for pushes to main (fork PRs can trigger workflow_run)"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateGitHubOidcProvider, !Ref GitHubOidcProvider, !Ref GitHubOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub "repo:${GitHubRepository}:environment:${GitHubEnvironment}"
+      Policies:
+        - PolicyName: threecal-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt Repository.Arn
+              - Sid: ReadStackOutputs
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - Sid: RunDeployOnInstance
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"
+              - Sid: ReadDeployResult
+                Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                Resource: "*"
+
+Outputs:
+  ApiPublicIp:
+    Description: Point the ApiDomain A record here.
+    Value: !Ref ElasticIp
+  ApiUrl:
+    Description: Public API base URL once DNS and the certificate are in place.
+    Value: !Sub "https://${ApiDomain}"
+  InstanceId:
+    Description: API instance (connect with SSM Session Manager).
+    Value: !Ref Instance
+  EcrRepositoryUri:
+    Description: Image repository for the API.
+    Value: !GetAtt Repository.RepositoryUri
+  DeployRoleArn:
+    Description: Role for GitHub Actions (set as the AWS_DEPLOY_ROLE_ARN repository variable).
+    Value: !GetAtt DeployRole.Arn
+  DatabaseEndpoint:
+    Description: Private Postgres endpoint.
+    Value: !GetAtt Database.Endpoint.Address
+  DatabaseSecretArn:
+    Description: Secrets Manager secret with the Postgres master credentials.
+    Value: !Ref DatabaseSecret
+  ParameterPath:
+    Description: SSM Parameter Store path the instance loads app settings from.
+    Value: !Sub "/threecal/${EnvironmentName}"
